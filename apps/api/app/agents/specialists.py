@@ -1,0 +1,621 @@
+"""Independently testable specialized agents: Supervisor, Planner, Research, Execution, Verification, Recovery."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from app.agents.guardrails import scan_for_prompt_injection
+from app.agents.llm_gateway import LLMGateway
+from app.agents.state import AgentTraceEvent, ExecutionPlan, OrchestrationState, PlanStep
+from app.core.security import redact_secrets
+from app.services.policy_engine import PolicyEngine
+
+ToolInvoker = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+def _append_event(state: OrchestrationState, event: AgentTraceEvent) -> list[dict[str, Any]]:
+    return [*state.get("events", []), event.model_dump()]
+
+
+class SupervisorAgent:
+    """Understands user requests, enforces initial guardrails, and coordinates stages."""
+
+    async def run(self, state: OrchestrationState) -> dict[str, Any]:
+        request_text = state.get("user_request", "").strip()
+        guard = scan_for_prompt_injection(request_text)
+
+        if not guard.safe:
+            event = AgentTraceEvent(
+                agent="Supervisor Agent",
+                action="guardrail_check",
+                status="blocked",
+                details={"matched_rules": guard.matched_rules, "reason": guard.reason},
+            )
+            return {
+                "status": "blocked",
+                "next_stage": "end",
+                "guardrail_blocked": True,
+                "guardrail_reason": guard.reason,
+                "verified": False,
+                "final_output": {
+                    "status": "blocked",
+                    "reason": guard.reason,
+                },
+                "events": _append_event(state, event),
+            }
+
+        event = AgentTraceEvent(
+            agent="Supervisor Agent",
+            action="initialize_orchestration",
+            status="ok",
+            details={
+                "available_tool_count": len(state.get("available_tools", [])),
+                "request_preview": request_text[:120],
+            },
+        )
+        return {
+            "status": "planning",
+            "next_stage": "planner",
+            "guardrail_blocked": False,
+            "events": _append_event(state, event),
+        }
+
+
+class PlannerAgent:
+    """Converts natural language into a validated ExecutionPlan selecting tools and dependencies."""
+
+    def __init__(self, llm: LLMGateway | None = None) -> None:
+        self.llm = llm or LLMGateway()
+
+    def _deterministic_plan(
+        self,
+        user_request: str,
+        available_tools: list[dict[str, Any]],
+    ) -> ExecutionPlan:
+        req_lower = user_request.lower()
+        steps: list[PlanStep] = []
+
+        by_name = {t["name"]: t for t in available_tools}
+
+        # Match relevant READ_ONLY research tools first
+        if "list_workflows" in by_name and any(k in req_lower for k in ("workflow", "automation", "status", "list", "audit", "summarize")):
+            t = by_name["list_workflows"]
+            steps.append(
+                PlanStep(
+                    step_id="step-research-1",
+                    title="Inspect existing workspace workflows",
+                    agent_type="research",
+                    server_name=t["server_name"],
+                    tool_name="list_workflows",
+                    arguments={},
+                    rationale="Gather current workflow state via READ_ONLY MCP tool.",
+                )
+            )
+
+        if "list_repositories" in by_name and any(k in req_lower for k in ("github", "repo", "repository", "code", "pr", "issue")):
+            t = by_name["list_repositories"]
+            steps.append(
+                PlanStep(
+                    step_id=f"step-research-{len(steps) + 1}",
+                    title="List GitHub repositories",
+                    agent_type="research",
+                    server_name=t["server_name"],
+                    tool_name="list_repositories",
+                    arguments={"limit": 5},
+                    rationale="Gather repository inventory via READ_ONLY GitHub MCP tool.",
+                )
+            )
+
+        # Match controlled write tools when explicitly requested
+        if "create_issue" in by_name and any(k in req_lower for k in ("create issue", "open issue", "file issue", "new issue")):
+            t = by_name["create_issue"]
+            steps.append(
+                PlanStep(
+                    step_id=f"step-exec-{len(steps) + 1}",
+                    title="Create GitHub issue",
+                    agent_type="execution",
+                    depends_on=[s.step_id for s in steps],
+                    server_name=t["server_name"],
+                    tool_name="create_issue",
+                    arguments={
+                        "owner": "agentflow-demo",
+                        "repo": "automation-core",
+                        "title": user_request[:80],
+                        "body": f"Generated by AgentFlow AI Planner for request: {user_request}",
+                    },
+                    rationale="Write operation requested; subject to PolicyEngine approval gate.",
+                )
+            )
+
+        if "create_workflow" in by_name and any(k in req_lower for k in ("create workflow", "new workflow", "save workflow")):
+            t = by_name["create_workflow"]
+            steps.append(
+                PlanStep(
+                    step_id=f"step-exec-{len(steps) + 1}",
+                    title="Create AgentFlow workflow",
+                    agent_type="execution",
+                    depends_on=[s.step_id for s in steps],
+                    server_name=t["server_name"],
+                    tool_name="create_workflow",
+                    arguments={
+                        "name": user_request[:60],
+                        "description": "Created via AgentFlow Planner & Execution Agents",
+                        "source_prompt": user_request,
+                    },
+                    rationale="Persist requested workflow via AgentFlow MCP.",
+                )
+            )
+
+        # Fallback if no MCP tools matched or none connected
+        if not steps:
+            if available_tools:
+                read_only = next((t for t in available_tools if t.get("risk_level") == "READ_ONLY"), None)
+                if read_only:
+                    steps.append(
+                        PlanStep(
+                            step_id="step-research-1",
+                            title=f"Gather context with {read_only['name']}",
+                            agent_type="research",
+                            server_name=read_only["server_name"],
+                            tool_name=read_only["name"],
+                            arguments={},
+                            rationale="Read-only discovery step.",
+                        )
+                    )
+            if not steps:
+                steps.append(
+                    PlanStep(
+                        step_id="step-research-1",
+                        title="Analyze user request and workspace context",
+                        agent_type="research",
+                        rationale="No external MCP tools matched; synthesize structured analysis.",
+                    )
+                )
+
+        steps.append(
+            PlanStep(
+                step_id="step-verify-final",
+                title="Verify outputs against request goals",
+                agent_type="verification",
+                depends_on=[s.step_id for s in steps],
+                rationale="Independent verification of execution completeness.",
+            )
+        )
+
+        return ExecutionPlan(
+            goal=user_request,
+            steps=steps,
+            summary=f"Structured {len(steps)}-step plan using {len(available_tools)} discovered MCP tools.",
+        )
+
+    async def run(self, state: OrchestrationState) -> dict[str, Any]:
+        user_request = state.get("user_request", "")
+        available_tools = state.get("available_tools", [])
+        cfg = (state.get("agent_configs") or {}).get("planner", {})
+        provider = cfg.get("model_provider", "nvidia_nim")
+        model_name = cfg.get("model_name", "nvidia/llama-3.1-nemotron-70b-instruct")
+        temperature = float(cfg.get("temperature", 0.15))
+
+        fallback_plan = self._deterministic_plan(user_request, available_tools)
+
+        tool_catalog_text = json.dumps(
+            [
+                {
+                    "server": t["server_name"],
+                    "name": t["name"],
+                    "risk": t.get("risk_level"),
+                    "description": t.get("description", "")[:120],
+                }
+                for t in available_tools
+            ]
+        )
+
+        llm_resp = await self.llm.generate(
+            provider=provider,
+            model_name=model_name,
+            system_prompt=cfg.get(
+                "system_prompt",
+                "You are the Planner Agent. Output JSON matching ExecutionPlan(goal, summary, steps).",
+            ),
+            user_prompt=(
+                f"Request: {user_request}\n"
+                f"Available MCP tools: {tool_catalog_text}\n"
+                "Return valid JSON for ExecutionPlan."
+            ),
+            temperature=temperature,
+            json_mode=True,
+            force_mock=bool(state.get("force_mock", False)),
+            mock_payload=fallback_plan.model_dump(),
+        )
+
+        try:
+            raw_json = json.loads(llm_resp.content)
+            plan = ExecutionPlan.model_validate(raw_json)
+            if not plan.steps:
+                plan = fallback_plan
+        except Exception:
+            plan = fallback_plan
+
+        event = AgentTraceEvent(
+            agent="Planner Agent",
+            action="generate_plan",
+            status="ok",
+            details={"step_count": len(plan.steps), "summary": plan.summary},
+            tokens_used=llm_resp.tokens_used,
+            model_provider=llm_resp.provider,
+            is_mock=llm_resp.is_mock,
+        )
+        return {
+            "status": "researching",
+            "next_stage": "research",
+            "plan": plan.model_dump(),
+            "total_tokens": state.get("total_tokens", 0) + llm_resp.tokens_used,
+            "is_mock": bool(state.get("is_mock", False) or llm_resp.is_mock),
+            "events": _append_event(state, event),
+        }
+
+
+class ResearchAgent:
+    """Gathers context using authorized READ_ONLY MCP tools."""
+
+    def __init__(self, policy_engine: PolicyEngine | None = None) -> None:
+        self.policy = policy_engine or PolicyEngine()
+
+    async def run(
+        self,
+        state: OrchestrationState,
+        tool_invoker: ToolInvoker | None = None,
+    ) -> dict[str, Any]:
+        plan = ExecutionPlan.model_validate(state.get("plan") or {"goal": state.get("user_request", "")})
+        available = {t["name"]: t for t in state.get("available_tools", [])}
+        findings: list[dict[str, Any]] = list(state.get("research_findings", []))
+        errors: list[dict[str, Any]] = list(state.get("errors", []))
+
+        for step in plan.steps:
+            if step.agent_type != "research":
+                continue
+            if not step.tool_name or not step.server_name or tool_invoker is None:
+                findings.append({"step_id": step.step_id, "title": step.title, "note": "Context analyzed"})
+                continue
+
+            tool_meta = available.get(step.tool_name, {})
+            decision = self.policy.evaluate_tool_action(
+                tool_name=step.tool_name,
+                risk_level=tool_meta.get("risk_level"),
+                workspace_settings=state.get("workspace_settings"),
+            )
+            if not decision.allowed:
+                findings.append(
+                    {
+                        "step_id": step.step_id,
+                        "tool": step.tool_name,
+                        "skipped": True,
+                        "reason": f"ResearchAgent only executes READ_ONLY tools: {decision.reason}",
+                    }
+                )
+                continue
+
+            try:
+                res = await tool_invoker(step.server_name, step.tool_name, step.arguments)
+                if res.get("success"):
+                    findings.append(
+                        {
+                            "step_id": step.step_id,
+                            "server": step.server_name,
+                            "tool": step.tool_name,
+                            "output": redact_secrets(res.get("structured_output")),
+                        }
+                    )
+                else:
+                    errors.append(
+                        {
+                            "step_id": step.step_id,
+                            "server": step.server_name,
+                            "tool": step.tool_name,
+                            "error": res.get("error_message", "Tool execution failed"),
+                            "transient": True,
+                            "risk_level": decision.classification,
+                        }
+                    )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "step_id": step.step_id,
+                        "server": step.server_name,
+                        "tool": step.tool_name,
+                        "error": str(redact_secrets(str(exc))),
+                        "transient": True,
+                        "risk_level": decision.classification,
+                    }
+                )
+
+        event = AgentTraceEvent(
+            agent="Research Agent",
+            action="gather_context",
+            status="error" if errors else "ok",
+            details={"findings_count": len(findings), "error_count": len(errors)},
+        )
+        return {
+            "status": "executing",
+            "next_stage": "execution",
+            "research_findings": findings,
+            "errors": errors,
+            "events": _append_event(state, event),
+        }
+
+
+class ExecutionAgent:
+    """Executes authorized MCP actions and pauses on CONTROLLED_WRITE approvals."""
+
+    def __init__(self, policy_engine: PolicyEngine | None = None) -> None:
+        self.policy = policy_engine or PolicyEngine()
+
+    async def run(
+        self,
+        state: OrchestrationState,
+        tool_invoker: ToolInvoker | None = None,
+    ) -> dict[str, Any]:
+        plan = ExecutionPlan.model_validate(state.get("plan") or {"goal": state.get("user_request", "")})
+        available = {t["name"]: t for t in state.get("available_tools", [])}
+        pre_approved = set(state.get("pre_approved_tools", []))
+        tool_results: list[dict[str, Any]] = list(state.get("tool_results", []))
+        pending_approvals: list[dict[str, Any]] = list(state.get("pending_approvals", []))
+        errors: list[dict[str, Any]] = list(state.get("errors", []))
+
+        for step in plan.steps:
+            if step.agent_type != "execution":
+                continue
+            if not step.tool_name or not step.server_name:
+                continue
+
+            tool_meta = available.get(step.tool_name, {})
+            decision = self.policy.evaluate_tool_action(
+                tool_name=step.tool_name,
+                risk_level=tool_meta.get("risk_level"),
+                workspace_settings=state.get("workspace_settings"),
+                pre_approved=step.tool_name in pre_approved,
+            )
+
+            if decision.blocked:
+                errors.append(
+                    {
+                        "step_id": step.step_id,
+                        "tool": step.tool_name,
+                        "error": decision.reason,
+                        "transient": False,
+                        "risk_level": decision.classification,
+                    }
+                )
+                continue
+
+            if decision.requires_approval:
+                pending_approvals.append(
+                    {
+                        "step_id": step.step_id,
+                        "server_name": step.server_name,
+                        "tool_name": step.tool_name,
+                        "arguments": redact_secrets(step.arguments),
+                        "classification": decision.classification,
+                        "description": f"Execute MCP tool '{step.server_name}/{step.tool_name}' ({step.title})",
+                    }
+                )
+                continue
+
+            if tool_invoker is None:
+                continue
+
+            try:
+                res = await tool_invoker(step.server_name, step.tool_name, step.arguments)
+                tool_results.append(
+                    {
+                        "step_id": step.step_id,
+                        "server_name": step.server_name,
+                        "tool_name": step.tool_name,
+                        "success": bool(res.get("success")),
+                        "output": redact_secrets(res.get("structured_output")),
+                        "error_message": res.get("error_message"),
+                    }
+                )
+                if not res.get("success"):
+                    errors.append(
+                        {
+                            "step_id": step.step_id,
+                            "server": step.server_name,
+                            "tool": step.tool_name,
+                            "error": res.get("error_message", "Execution failed"),
+                            "transient": True,
+                            "risk_level": decision.classification,
+                        }
+                    )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "step_id": step.step_id,
+                        "server": step.server_name,
+                        "tool": step.tool_name,
+                        "error": str(redact_secrets(str(exc))),
+                        "transient": True,
+                        "risk_level": decision.classification,
+                    }
+                )
+
+        if pending_approvals:
+            next_stage = "awaiting_approval"
+            status = "awaiting_approval"
+        elif errors and state.get("retry_count", 0) < 1:
+            next_stage = "recovery"
+            status = "recovering"
+        else:
+            next_stage = "verification"
+            status = "verifying"
+
+        event = AgentTraceEvent(
+            agent="Execution Agent",
+            action="execute_mcp_steps",
+            status=status,
+            details={
+                "executed_count": len(tool_results),
+                "pending_approvals": len(pending_approvals),
+                "errors": len(errors),
+            },
+        )
+        return {
+            "status": status,
+            "next_stage": next_stage,
+            "tool_results": tool_results,
+            "pending_approvals": pending_approvals,
+            "errors": errors,
+            "events": _append_event(state, event),
+        }
+
+
+class RecoveryAgent:
+    """Diagnoses transient failures, retries safe READ_ONLY steps, and never bypasses security."""
+
+    def __init__(self, policy_engine: PolicyEngine | None = None) -> None:
+        self.policy = policy_engine or PolicyEngine()
+
+    async def run(
+        self,
+        state: OrchestrationState,
+        tool_invoker: ToolInvoker | None = None,
+    ) -> dict[str, Any]:
+        errors = list(state.get("errors", []))
+        findings = list(state.get("research_findings", []))
+        remaining_errors: list[dict[str, Any]] = []
+        recovered = 0
+
+        for err in errors:
+            is_transient = bool(err.get("transient", False))
+            tool_name = err.get("tool")
+            server_name = err.get("server")
+            risk = err.get("risk_level", "CONTROLLED_WRITE")
+
+            # Strictly refuse to bypass security policies
+            if risk in ("CONTROLLED_WRITE", "RESTRICTED") and not err.get("pre_approved"):
+                remaining_errors.append(err)
+                continue
+
+            if is_transient and tool_name and server_name and tool_invoker is not None:
+                try:
+                    res = await tool_invoker(server_name, tool_name, {})
+                    if res.get("success"):
+                        findings.append(
+                            {
+                                "step_id": err.get("step_id"),
+                                "server": server_name,
+                                "tool": tool_name,
+                                "recovered": True,
+                                "output": redact_secrets(res.get("structured_output")),
+                            }
+                        )
+                        recovered += 1
+                        continue
+                except Exception:
+                    pass
+            remaining_errors.append(err)
+
+        event = AgentTraceEvent(
+            agent="Recovery Agent",
+            action="diagnose_and_recover",
+            status="ok" if not remaining_errors else "partial",
+            details={
+                "recovered_count": recovered,
+                "remaining_errors": len(remaining_errors),
+                "policy_bypass_refused": True,
+            },
+        )
+        return {
+            "status": "verifying",
+            "next_stage": "verification",
+            "retry_count": state.get("retry_count", 0) + 1,
+            "research_findings": findings,
+            "errors": remaining_errors,
+            "events": _append_event(state, event),
+        }
+
+
+class VerificationAgent:
+    """Validates execution consistency, detects incomplete steps, and synthesizes output."""
+
+    def __init__(self, llm: LLMGateway | None = None) -> None:
+        self.llm = llm or LLMGateway()
+
+    async def run(self, state: OrchestrationState) -> dict[str, Any]:
+        errors = state.get("errors", [])
+        findings = state.get("research_findings", [])
+        tool_results = state.get("tool_results", [])
+        cfg = (state.get("agent_configs") or {}).get("verification", {})
+        provider = cfg.get("model_provider", "gemini")
+        model_name = cfg.get("model_name", "gemini-2.5-flash")
+
+        verified = len(errors) == 0
+        mock_summary = {
+            "verified": verified,
+            "summary": (
+                f"Verified execution for request: '{state.get('user_request', '')[:80]}'. "
+                f"Collected {len(findings)} research findings and {len(tool_results)} tool results."
+                if verified
+                else f"Verification detected {len(errors)} unresolved error(s)."
+            ),
+        }
+
+        llm_resp = await self.llm.generate(
+            provider=provider,
+            model_name=model_name,
+            system_prompt=cfg.get(
+                "system_prompt",
+                "You are the Verification Agent. Verify outputs against user goals and report JSON {verified, summary}.",
+            ),
+            user_prompt=json.dumps(
+                {
+                    "goal": state.get("user_request"),
+                    "findings": findings,
+                    "tool_results": tool_results,
+                    "errors": errors,
+                }
+            ),
+            temperature=0.0,
+            json_mode=True,
+            force_mock=bool(state.get("force_mock", False)),
+            mock_payload=mock_summary,
+        )
+
+        summary_text = mock_summary["summary"]
+        try:
+            parsed = json.loads(llm_resp.content)
+            summary_text = str(parsed.get("summary") or summary_text)
+        except Exception:
+            if llm_resp.content:
+                summary_text = llm_resp.content[:500]
+
+        final_status = "completed" if verified else "failed"
+        event = AgentTraceEvent(
+            agent="Verification Agent",
+            action="verify_consistency",
+            status="ok" if verified else "failed",
+            details={"verified": verified, "summary": summary_text[:200]},
+            tokens_used=llm_resp.tokens_used,
+            model_provider=llm_resp.provider,
+            is_mock=llm_resp.is_mock,
+        )
+        return {
+            "status": final_status,
+            "next_stage": "end",
+            "verified": verified,
+            "verification_summary": summary_text,
+            "total_tokens": state.get("total_tokens", 0) + llm_resp.tokens_used,
+            "is_mock": bool(state.get("is_mock", False) or llm_resp.is_mock),
+            "final_output": {
+                "status": final_status,
+                "verified": verified,
+                "summary": summary_text,
+                "research_findings": findings,
+                "tool_results": tool_results,
+                "errors": errors,
+            },
+            "events": _append_event(state, event),
+        }
