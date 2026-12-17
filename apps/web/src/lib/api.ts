@@ -1,5 +1,23 @@
-export const API_BASE_URL =
+export const DEFAULT_API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
+
+const API_URL_KEY = "agentflow_api_url";
+
+export function getApiBaseUrl(): string {
+  if (typeof window === "undefined") return DEFAULT_API_BASE_URL;
+  return localStorage.getItem(API_URL_KEY)?.replace(/\/$/, "") || DEFAULT_API_BASE_URL;
+}
+
+export function setApiBaseUrl(url: string | null): void {
+  if (typeof window === "undefined") return;
+  if (url && url.trim()) {
+    localStorage.setItem(API_URL_KEY, url.trim().replace(/\/$/, ""));
+  } else {
+    localStorage.removeItem(API_URL_KEY);
+  }
+}
+
+export const API_BASE_URL = DEFAULT_API_BASE_URL;
 
 const TOKEN_KEY = "agentflow_token";
 const WORKSPACE_KEY = "agentflow_workspace_id";
@@ -61,7 +79,7 @@ export async function apiFetch<T>(
     }
   }
 
-  const response = await fetch(`${API_BASE_URL}/api/v1${path}`, {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1${path}`, {
     ...rest,
     headers: reqHeaders,
   });

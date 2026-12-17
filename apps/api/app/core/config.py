@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "AgentFlow AI"
     APP_ENV: Literal["development", "test", "production"] = "development"
     API_V1_PREFIX: str = "/api/v1"
-    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000,https://patisravya.github.io"
 
     # Database
     DATABASE_URL: str = "sqlite:///./agentflow_dev.db"
